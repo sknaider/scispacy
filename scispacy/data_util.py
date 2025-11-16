@@ -6,6 +6,10 @@ import shutil
 import tempfile
 
 from scispacy.file_cache import cached_path
+from scispacy.exceptions import DataUtilError, FileFormatError, ResourceNotFoundError
+from scispacy.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 
 class MedMentionEntity(NamedTuple):
@@ -34,16 +38,29 @@ def process_example(lines: List[str]) -> MedMentionExample:
     PMID TAB StartIndex TAB EndIndex TAB MentionTextSegment TAB SemanticTypeID TAB EntityID
     ...
     """
-    pubmed_id, _, title = [x.strip() for x in lines[0].split("|", maxsplit=2)]
-    _, _, abstract = [x.strip() for x in lines[1].split("|", maxsplit=2)]
+    try:
+        pubmed_id, _, title = [x.strip() for x in lines[0].split("|", maxsplit=2)]
+        _, _, abstract = [x.strip() for x in lines[1].split("|", maxsplit=2)]
+    except (IndexError, ValueError) as e:
+        logger.error(f"Invalid MedMention format in header lines: {e}", extra={"error": str(e)})
+        raise FileFormatError(f"Invalid MedMention format: {e}") from e
 
     entities = []
-    for entity_line in lines[2:]:
-        _, start, end, mention, mention_type, umls_id = entity_line.split("\t")
-        mention_type = mention_type.split(",")[0]
-        entities.append(
-            MedMentionEntity(int(start), int(end), mention, mention_type, umls_id)
-        )
+    for i, entity_line in enumerate(lines[2:], start=3):
+        try:
+            _, start, end, mention, mention_type, umls_id = entity_line.split("\t")
+            mention_type = mention_type.split(",")[0]
+            entities.append(
+                MedMentionEntity(int(start), int(end), mention, mention_type, umls_id)
+            )
+        except (ValueError, IndexError) as e:
+            logger.warning(
+                f"Skipping invalid entity line {i}: {entity_line[:50]}...",
+                extra={"line_number": i, "error": str(e)}
+            )
+            # Continue processing other entities instead of failing completely
+            continue
+
     return MedMentionExample(
         title, abstract, title + " " + abstract, pubmed_id, entities
     )
@@ -52,19 +69,58 @@ def process_example(lines: List[str]) -> MedMentionExample:
 def med_mentions_example_iterator(filename: str) -> Iterator[MedMentionExample]:
     """
     Iterates over a Med Mentions file, yielding examples.
+
+    Parameters
+    ----------
+    filename : str
+        Path to the MedMentions file.
+
+    Yields
+    ------
+    MedMentionExample
+        Parsed examples from the file.
+
+    Raises
+    ------
+    ResourceNotFoundError
+        If the file doesn't exist.
+    DataUtilError
+        If there's an error reading the file.
     """
-    with open(filename, "r", encoding="utf-8") as med_mentions_file:
-        lines = []
-        for line in med_mentions_file:
-            line = line.strip()
-            if line:
-                lines.append(line)
-            else:
-                yield process_example(lines)
-                lines = []
-        # Pick up stragglers
-        if lines:
-            yield process_example(lines)
+    if not os.path.exists(filename):
+        logger.error(f"MedMentions file not found: {filename}")
+        raise ResourceNotFoundError(f"File not found: {filename}")
+
+    try:
+        with open(filename, "r", encoding="utf-8") as med_mentions_file:
+            lines = []
+            line_number = 0
+            for line in med_mentions_file:
+                line_number += 1
+                line = line.strip()
+                if line:
+                    lines.append(line)
+                else:
+                    if lines:
+                        try:
+                            yield process_example(lines)
+                        except FileFormatError as e:
+                            logger.warning(f"Skipping malformed example at line {line_number}: {e}")
+                            # Continue with next example instead of failing
+                        lines = []
+            # Pick up stragglers
+            if lines:
+                try:
+                    yield process_example(lines)
+                except FileFormatError as e:
+                    logger.warning(f"Skipping malformed example at end of file: {e}")
+
+    except IOError as e:
+        logger.error(f"Failed to read MedMentions file: {e}", extra={"error": str(e)})
+        raise DataUtilError(f"Failed to read file: {e}") from e
+    except Exception as e:
+        logger.error(f"Unexpected error processing MedMentions file: {e}", extra={"error": str(e)})
+        raise DataUtilError(f"Unexpected error: {e}") from e
 
 
 def select_subset_of_overlapping_chain(

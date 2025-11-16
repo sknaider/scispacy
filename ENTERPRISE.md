@@ -134,7 +134,53 @@ validate_file_size(file_size_bytes, max_size=1024*1024*1024)  # 1GB limit
 - File size limits (default 1GB)
 - HTTPS enforcement option
 
-### 4. Enhanced File Caching
+### 4. Centralized Configuration Module
+
+Enterprise-grade configuration management:
+
+```python
+from scispacy.config import configure, get_config
+
+# Configure all enterprise features at once
+config = configure(
+    log_level="INFO",
+    json_logging=True,
+    num_threads=16,
+    request_timeout=60,
+    max_retries=5,
+    require_https=True,
+    validate_security=True
+)
+
+# Or get current configuration
+config = get_config()
+print(config.to_dict())
+```
+
+**Configuration Parameters:**
+- `log_level`: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+- `json_logging`: Enable JSON format for logs
+- `cache_dir`: Directory for caching (default: ~/.scispacy)
+- `allowed_domains`: Set of allowed domains for downloads
+- `require_https`: Enforce HTTPS for all downloads
+- `max_download_size`: Maximum file size in bytes (default: 1GB)
+- `request_timeout`: HTTP request timeout in seconds (default: 30)
+- `max_retries`: Maximum retry attempts (default: 3)
+- `num_threads`: Number of threads for parallel operations (default: CPU count)
+- `validate_security`: Enable URL/path security validation (default: True)
+
+**Environment Variables:**
+All configuration parameters can be set via environment variables:
+```bash
+export SCISPACY_LOG_LEVEL=DEBUG
+export SCISPACY_NUM_THREADS=16
+export SCISPACY_REQUEST_TIMEOUT=60
+export SCISPACY_JSON_LOGGING=true
+export SCISPACY_REQUIRE_HTTPS=true
+export SCISPACY_VALIDATE_SECURITY=true
+```
+
+### 5. Enhanced File Caching
 
 Improved caching with security and reliability:
 

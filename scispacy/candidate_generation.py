@@ -23,6 +23,14 @@ from scispacy.linking_utils import (
     RxNorm,
     HumanPhenotypeOntology,
 )
+from scispacy.exceptions import (
+    CandidateGenerationError,
+    ResourceNotFoundError,
+    ConfigurationError,
+)
+from scispacy.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 
 class LinkerPaths(NamedTuple):
@@ -165,18 +173,33 @@ def load_approximate_nearest_neighbours_index(
         but reducing to around ~100 will increase query speed by an order
         of magnitude for a small performance hit.
     """
-    concept_alias_tfidfs = scipy.sparse.load_npz(
-        cached_path(linker_paths.tfidf_vectors)
-    ).astype(numpy.float32)
-    ann_index = nmslib.init(
-        method="hnsw",
-        space="cosinesimil_sparse",
-        data_type=nmslib.DataType.SPARSE_VECTOR,
-    )
-    ann_index.addDataPointBatch(concept_alias_tfidfs)
-    ann_index.loadIndex(cached_path(linker_paths.ann_index))
-    query_time_params = {"efSearch": ef_search}
-    ann_index.setQueryTimeParams(query_time_params)
+    try:
+        logger.debug(f"Loading TF-IDF vectors from {linker_paths.tfidf_vectors}")
+        concept_alias_tfidfs = scipy.sparse.load_npz(
+            cached_path(linker_paths.tfidf_vectors)
+        ).astype(numpy.float32)
+    except Exception as e:
+        logger.error(f"Failed to load TF-IDF vectors: {e}", extra={"error": str(e)})
+        raise CandidateGenerationError(f"Failed to load TF-IDF vectors: {e}") from e
+
+    try:
+        ann_index = nmslib.init(
+            method="hnsw",
+            space="cosinesimil_sparse",
+            data_type=nmslib.DataType.SPARSE_VECTOR,
+        )
+        ann_index.addDataPointBatch(concept_alias_tfidfs)
+        logger.debug(f"Loading ANN index from {linker_paths.ann_index}")
+        ann_index.loadIndex(cached_path(linker_paths.ann_index))
+        query_time_params = {"efSearch": ef_search}
+        ann_index.setQueryTimeParams(query_time_params)
+        logger.info(
+            "ANN index loaded successfully",
+            extra={"ef_search": ef_search}
+        )
+    except Exception as e:
+        logger.error(f"Failed to load ANN index: {e}", extra={"error": str(e)})
+        raise CandidateGenerationError(f"Failed to load ANN index: {e}") from e
 
     return ann_index
 
@@ -281,7 +304,10 @@ class CandidateGenerator:
         empty_vectors_boolean_flags = numpy.array(vectors.sum(axis=1) != 0).reshape(-1)
         empty_vectors_count = vectors.shape[0] - sum(empty_vectors_boolean_flags)
         if self.verbose:
-            print(f"Number of empty vectors: {empty_vectors_count}")
+            logger.info(
+                f"Number of empty vectors: {empty_vectors_count}",
+                extra={"empty_count": empty_vectors_count, "total": vectors.shape[0]}
+            )
 
         # init extended_neighbors with a list of Nones
         extended_neighbors = numpy.empty(
@@ -350,22 +376,42 @@ class CandidateGenerator:
         to the same canonical id.
         """
         if self.verbose:
-            print(f"Generating candidates for {len(mention_texts)} mentions")
+            logger.info(
+                f"Generating candidates for {len(mention_texts)} mentions",
+                extra={"mention_count": len(mention_texts), "k": k}
+            )
 
         # tfidf vectorizer crashes on an empty array, so we return early here
         if mention_texts == []:
+            logger.debug("Empty mention list, returning early")
             return []
 
-        tfidfs = self.vectorizer.transform(mention_texts)
+        try:
+            tfidfs = self.vectorizer.transform(mention_texts)
+        except Exception as e:
+            logger.error(f"TF-IDF vectorization failed: {e}", extra={"error": str(e)})
+            raise CandidateGenerationError(f"Failed to vectorize mentions: {e}") from e
+
         start_time = datetime.datetime.now()
 
         # `ann_index.knnQueryBatch` crashes if one of the vectors is all zeros.
         # `nmslib_knn_with_zero_vectors` is a wrapper around `ann_index.knnQueryBatch` that addresses this issue.
-        batch_neighbors, batch_distances = self.nmslib_knn_with_zero_vectors(tfidfs, k)
+        try:
+            batch_neighbors, batch_distances = self.nmslib_knn_with_zero_vectors(tfidfs, k)
+        except Exception as e:
+            logger.error(f"KNN query failed: {e}", extra={"error": str(e)})
+            raise CandidateGenerationError(f"Failed to find nearest neighbors: {e}") from e
+
         end_time = datetime.datetime.now()
         total_time = end_time - start_time
         if self.verbose:
-            print(f"Finding neighbors took {total_time.total_seconds()} seconds")
+            logger.info(
+                f"Finding neighbors took {total_time.total_seconds():.2f} seconds",
+                extra={
+                    "duration_seconds": total_time.total_seconds(),
+                    "mentions_count": len(mention_texts)
+                }
+            )
         batch_mention_candidates = []
         for neighbors, distances in zip(batch_neighbors, batch_distances):
             if neighbors is None:
@@ -439,7 +485,12 @@ def create_tfidf_ann_index(
     # `C` for Construction. Set to the maximum recommended value
     # Improves recall at the expense of longer indexing time
     construction = 2000
-    num_threads = 60  # set based on the machine
+    # Get num_threads from environment or use CPU count
+    num_threads = int(os.environ.get("SCISPACY_NUM_THREADS", os.cpu_count() or 4))
+    logger.info(
+        f"Using {num_threads} threads for index construction",
+        extra={"num_threads": num_threads}
+    )
     index_params = {
         "M": m_parameter,
         "indexThreadQty": num_threads,
@@ -447,35 +498,62 @@ def create_tfidf_ann_index(
         "post": 0,
     }
 
-    concept_aliases = list(kb.alias_to_cuis.keys())
+    try:
+        concept_aliases = list(kb.alias_to_cuis.keys())
+    except Exception as e:
+        logger.error(f"Failed to get aliases from KB: {e}", extra={"error": str(e)})
+        raise CandidateGenerationError(f"Failed to get KB aliases: {e}") from e
 
     # NOTE: here we are creating the tf-idf vectorizer with float32 type, but we can serialize the
     # resulting vectors using float16, meaning they take up half the memory on disk. Unfortunately
     # we can't use the float16 format to actually run the vectorizer, because of this bug in sparse
     # matrix representations in scipy: https://github.com/scipy/scipy/issues/7408
-    print(f"Fitting tfidf vectorizer on {len(concept_aliases)} aliases")
+    logger.info(
+        f"Fitting tfidf vectorizer on {len(concept_aliases)} aliases",
+        extra={"alias_count": len(concept_aliases)}
+    )
     tfidf_vectorizer = TfidfVectorizer(
         analyzer="char_wb", ngram_range=(3, 3), min_df=10, dtype=numpy.float32
     )
     start_time = datetime.datetime.now()
-    concept_alias_tfidfs = tfidf_vectorizer.fit_transform(concept_aliases)
+    try:
+        concept_alias_tfidfs = tfidf_vectorizer.fit_transform(concept_aliases)
+    except Exception as e:
+        logger.error(f"TF-IDF fitting failed: {e}", extra={"error": str(e)})
+        raise CandidateGenerationError(f"Failed to fit TF-IDF vectorizer: {e}") from e
+
     if linker_paths is not None:
         tfidf_vectorizer_path = linker_paths.tfidf_vectorizer
-        print(f"Saving tfidf vectorizer to {tfidf_vectorizer_path}")
-        joblib.dump(tfidf_vectorizer, tfidf_vectorizer_path)
+        logger.info(
+            f"Saving tfidf vectorizer to {tfidf_vectorizer_path}",
+            extra={"path": tfidf_vectorizer_path}
+        )
+        try:
+            joblib.dump(tfidf_vectorizer, tfidf_vectorizer_path)
+        except Exception as e:
+            logger.error(f"Failed to save vectorizer: {e}", extra={"error": str(e)})
+            raise CandidateGenerationError(f"Failed to save vectorizer: {e}") from e
+
     end_time = datetime.datetime.now()
     total_time = end_time - start_time
-    print(f"Fitting and saving vectorizer took {total_time.total_seconds()} seconds")
+    logger.info(
+        f"Fitting and saving vectorizer took {total_time.total_seconds():.2f} seconds",
+        extra={"duration_seconds": total_time.total_seconds()}
+    )
 
-    print("Finding empty (all zeros) tfidf vectors")
+    logger.info("Finding empty (all zeros) tfidf vectors")
     empty_tfidfs_boolean_flags = numpy.array(
         concept_alias_tfidfs.sum(axis=1) != 0
     ).reshape(-1)
     number_of_non_empty_tfidfs = sum(empty_tfidfs_boolean_flags == False)  # noqa: E712
     total_number_of_tfidfs = numpy.size(concept_alias_tfidfs, 0)
 
-    print(
-        f"Deleting {number_of_non_empty_tfidfs}/{total_number_of_tfidfs} aliases because their tfidf is empty"
+    logger.info(
+        f"Deleting {number_of_non_empty_tfidfs}/{total_number_of_tfidfs} aliases because their tfidf is empty",
+        extra={
+            "empty_count": number_of_non_empty_tfidfs,
+            "total_count": total_number_of_tfidfs
+        }
     )
     # remove empty tfidf vectors, otherwise nmslib will crash
     concept_aliases = [
@@ -489,29 +567,60 @@ def create_tfidf_ann_index(
     if linker_paths is not None:
         tfidf_vectors_path = linker_paths.tfidf_vectors
         concept_aliases_path = linker_paths.concept_aliases_list
-        print(
-            f"Saving list of concept ids and tfidfs vectors to {concept_aliases_path} and {tfidf_vectors_path}"
+        logger.info(
+            f"Saving list of concept ids and tfidfs vectors to {concept_aliases_path} and {tfidf_vectors_path}",
+            extra={
+                "aliases_path": concept_aliases_path,
+                "vectors_path": tfidf_vectors_path
+            }
         )
-        with open(concept_aliases_path, "w") as file:
-            json.dump(concept_aliases, file)
-        scipy.sparse.save_npz(
-            tfidf_vectors_path, concept_alias_tfidfs.astype(numpy.float16)
-        )
+        try:
+            with open(concept_aliases_path, "w", encoding="utf-8") as file:
+                json.dump(concept_aliases, file)
+        except Exception as e:
+            logger.error(f"Failed to save concept aliases: {e}", extra={"error": str(e)})
+            raise CandidateGenerationError(f"Failed to save concept aliases: {e}") from e
 
-    print(f"Fitting ann index on {len(concept_aliases)} aliases (takes 2 hours)")
-    start_time = datetime.datetime.now()
-    ann_index = nmslib.init(
-        method="hnsw",
-        space="cosinesimil_sparse",
-        data_type=nmslib.DataType.SPARSE_VECTOR,
+        try:
+            scipy.sparse.save_npz(
+                tfidf_vectors_path, concept_alias_tfidfs.astype(numpy.float16)
+            )
+        except Exception as e:
+            logger.error(f"Failed to save TF-IDF vectors: {e}", extra={"error": str(e)})
+            raise CandidateGenerationError(f"Failed to save TF-IDF vectors: {e}") from e
+
+    logger.info(
+        f"Fitting ann index on {len(concept_aliases)} aliases (may take up to 2 hours)",
+        extra={"alias_count": len(concept_aliases)}
     )
-    ann_index.addDataPointBatch(concept_alias_tfidfs)
-    ann_index.createIndex(index_params, print_progress=True)
+    start_time = datetime.datetime.now()
+
+    try:
+        ann_index = nmslib.init(
+            method="hnsw",
+            space="cosinesimil_sparse",
+            data_type=nmslib.DataType.SPARSE_VECTOR,
+        )
+        ann_index.addDataPointBatch(concept_alias_tfidfs)
+        ann_index.createIndex(index_params, print_progress=False)
+    except Exception as e:
+        logger.error(f"Failed to create ANN index: {e}", extra={"error": str(e)})
+        raise CandidateGenerationError(f"Failed to create ANN index: {e}") from e
+
     if linker_paths is not None:
         ann_index_path = linker_paths.ann_index
-        ann_index.saveIndex(ann_index_path)
+        try:
+            ann_index.saveIndex(ann_index_path)
+            logger.info(f"ANN index saved to {ann_index_path}", extra={"path": ann_index_path})
+        except Exception as e:
+            logger.error(f"Failed to save ANN index: {e}", extra={"error": str(e)})
+            raise CandidateGenerationError(f"Failed to save ANN index: {e}") from e
+
     end_time = datetime.datetime.now()
     elapsed_time = end_time - start_time
-    print(f"Fitting ann index took {elapsed_time.total_seconds()} seconds")
+    logger.info(
+        f"Fitting ann index took {elapsed_time.total_seconds():.2f} seconds",
+        extra={"duration_seconds": elapsed_time.total_seconds()}
+    )
 
     return concept_aliases, tfidf_vectorizer, ann_index
