@@ -1,0 +1,39 @@
+# CODEOWNERS file for scispaCy
+# See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default owners for everything in the repo
+* @allenai/scispacy-maintainers
+
+# Core library code
+/scispacy/ @allenai/scispacy-maintainers
+
+# Security-related files require extra review
+/SECURITY.md @allenai/scispacy-maintainers @allenai/security-team
+/scispacy/security.py @allenai/scispacy-maintainers @allenai/security-team
+/scispacy/exceptions.py @allenai/scispacy-maintainers
+
+# Configuration files
+/pyproject.toml @allenai/scispacy-maintainers
+/.flake8 @allenai/scispacy-maintainers
+/.pre-commit-config.yaml @allenai/scispacy-maintainers
+
+# CI/CD configuration
+/.github/ @allenai/scispacy-maintainers @allenai/devops-team
+/.github/workflows/ @allenai/scispacy-maintainers @allenai/devops-team
+/.github/dependabot.yml @allenai/scispacy-maintainers @allenai/devops-team
+
+# Tests
+/tests/ @allenai/scispacy-maintainers
+
+# Documentation
+/docs/ @allenai/scispacy-maintainers @allenai/docs-team
+/README.md @allenai/scispacy-maintainers @allenai/docs-team
+/RELEASE.md @allenai/scispacy-maintainers
+
+# Models and training
+/configs/ @allenai/scispacy-maintainers @allenai/ml-team
+/scripts/ @allenai/scispacy-maintainers @allenai/ml-team
+/project.yml @allenai/scispacy-maintainers @allenai/ml-team
+
+# Data
+/data/ @allenai/scispacy-maintainers @allenai/data-team

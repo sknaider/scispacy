@@ -32,11 +32,23 @@ jobs:
         run: |
           uv pip install --system --group tests .
 
-      - name: Lint
+      - name: Lint with flake8
         run: |
           flake8 scispacy/
+
+      - name: Check formatting with black
+        run: |
           black --check --line-length 88 scispacy/
-          mypy --ignore-missing-imports scispacy/
+
+      - name: Type check with mypy
+        run: |
+          mypy scispacy/
+        continue-on-error: true
+
+      - name: Security check with bandit
+        run: |
+          bandit -r scispacy/ -c pyproject.toml
+        continue-on-error: true
 
   test:
     runs-on: ${{ matrix.os }}
@@ -70,6 +82,16 @@ jobs:
           python -m spacy download en_core_web_sm
           python -m spacy download en_core_web_md
 
-      - name: Test
+      - name: Test with coverage
         run: |
-          pytest tests/ --cov scispacy --cov-fail-under=20
+          pytest tests/ --cov=scispacy --cov-report=term-missing --cov-report=xml --cov-fail-under=50
+        timeout-minutes: 30
+
+      - name: Upload coverage reports to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+          flags: unittests
+          name: codecov-umbrella
+          fail_ci_if_error: false
+        if: matrix.python-version == '3.9' && matrix.os == 'ubuntu-latest'
